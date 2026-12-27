@@ -6,12 +6,15 @@ import { useGLTF } from "@react-three/drei";
 import * as THREE from "three";
 import type { CameraMode } from "@/types";
 import { getStageDeckTextures } from "@/lib/proceduralTextures";
+import { StagePerformers } from "./StagePerformers";
+import { StagePyrotechnics } from "./StagePyrotechnics";
 
 interface ConcertStageProps {
   eventTitle: string;
   artistName: string;
   accentColor: string;
   cameraMode: CameraMode;
+  liveShowActive?: boolean;
 }
 
 /**
@@ -176,6 +179,7 @@ export function ConcertStage({
   artistName,
   accentColor,
   cameraMode,
+  liveShowActive = false,
 }: ConcertStageProps) {
   const screenMat = useCinemaLedMaterial(eventTitle, artistName, accentColor);
   const deckTex = useMemo(() => getStageDeckTextures(), []);
@@ -358,6 +362,17 @@ export function ConcertStage({
           />
         </mesh>
       ))}
+      {liveShowActive && (
+        <mesh position={[0, 1.855, 12.2]} rotation={[-Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[2.1, 12.0]} />
+          <meshStandardMaterial
+            color="#f8fafc"
+            emissive="#dbeafe"
+            emissiveIntensity={0.85}
+            roughness={0.3}
+          />
+        </mesh>
+      )}
 
       {/* ==================== HERO CIRCULAR B-STAGE (z = +19.2 -> world z = -7.8) ==================== */}
       <group position={[0, 0, 19.2]}>
@@ -534,6 +549,12 @@ export function ConcertStage({
       {/* Pro Stage Backline Equipment */}
       <primitive object={stageRig} position={[0, 2.0, 0]} scale={[1.08, 1.08, 1.08]} />
 
+      {/* Live Human Bandstars & B-Stage Star Dancer when Live Show is ON */}
+      <StagePerformers active={liveShowActive} />
+
+      {/* Stage-Lip & B-Stage Pyrotechnic Fire Jets when Live Show is ON */}
+      <StagePyrotechnics active={liveShowActive} />
+
       {/* Main Stage LED Video Wall & Side IMAG Screens */}
       <mesh position={[0, 7.4, -5.3]} material={screenMat}>
         <planeGeometry args={[24.6, 10.4]} />
@@ -639,8 +660,33 @@ export function ConcertStage({
         ))}
       </group>
 
+      {/* Live Show Diagonal Sky-Blue Searchlights Shooting Outward & Upward (as in reference photo!) */}
+      {liveShowActive && cameraMode !== "top-down" && (
+        <group>
+          {[
+            { pos: [-16, 8, -2], rotZ: 0.56, rotX: 0.14 },
+            { pos: [-12, 9, -3], rotZ: 0.42, rotX: 0.18 },
+            { pos: [16, 8, -2], rotZ: -0.56, rotX: 0.14 },
+            { pos: [12, 9, -3], rotZ: -0.42, rotX: 0.18 },
+            { pos: [-3.5, 5, -4], rotZ: 0.22, rotX: 0.22 },
+            { pos: [0, 5, -4], rotZ: 0, rotX: 0.24 },
+            { pos: [3.5, 5, -4], rotZ: -0.22, rotX: 0.22 },
+          ].map((beam, idx) => (
+            <group
+              key={`skybeam-${idx}`}
+              position={beam.pos as [number, number, number]}
+              rotation={[beam.rotX, 0, beam.rotZ]}
+            >
+              <mesh position={[0, 14, 0]} material={idx % 2 === 0 ? beamMatCobalt : beamMatWhiteBlue}>
+                <cylinderGeometry args={[1.9, 0.22, 28, 18, 1, true]} />
+              </mesh>
+            </group>
+          ))}
+        </group>
+      )}
+
       {/* Stage Wash Light (consolidated for 60 FPS shader speed) */}
-      <pointLight position={[0, 11.0, 5]} intensity={145} distance={52} color="#f8fafc" />
+      <pointLight position={[0, 11.0, 5]} intensity={liveShowActive ? 175 : 145} distance={54} color="#f8fafc" />
     </group>
   );
 }

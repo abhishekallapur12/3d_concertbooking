@@ -13,6 +13,7 @@ import {
 interface ArenaArchitectureProps {
   accentColor: string;
   cameraMode: CameraMode;
+  liveShowActive?: boolean;
 }
 
 function SteppedBowlTier({
@@ -305,6 +306,7 @@ function TierFasciaRing({
 export function ArenaArchitecture({
   accentColor,
   cameraMode,
+  liveShowActive = false,
 }: ArenaArchitectureProps) {
   const floorTex = useMemo(() => getArenaFloorTextures(), []);
   const concreteTex = useMemo(() => getConcreteBowlTextures(), []);
@@ -775,8 +777,14 @@ export function ArenaArchitecture({
             </mesh>
           ))}
 
-          {/* Consolidated Magenta Roof Uplight Floods (low shader overhead) */}
-          <pointLight position={[0, 26, 8]} intensity={175} distance={95} decay={1.0} color="#d946ef" />
+          {/* Warm golden-amber crown light when Live Show is ON, magenta wash before */}
+          <pointLight
+            position={[0, 26, 8]}
+            intensity={liveShowActive ? 140 : 175}
+            distance={95}
+            decay={1.0}
+            color={liveShowActive ? "#f59e0b" : "#d946ef"}
+          />
         </group>
       )}
     </group>

@@ -762,8 +762,157 @@ async function buildStageRigGlb() {
   await exportGlb(scene, "stage-rig.glb");
 }
 
+// ---------------------------------------------------------------------------
+// 6. Realistic Seated & Standing Concert Audience (.glb)
+//    Proper human proportions:
+//    - Seated total height ~1.30m (head clearly above 1.03m chair backrest!)
+//    - Standing total height ~1.74m
+//    - Separate CrowdBody, CrowdSkin, and CrowdHair for realistic rendering
+// ---------------------------------------------------------------------------
+async function buildCrowdGlbs() {
+  // --- A. Seated Concertgoer ---
+  {
+    const bodyParts = [];
+    const skinParts = [];
+    const hairParts = [];
+
+    // Thighs on seat pan (y = 0.48)
+    for (const lx of [-0.1, 0.1]) {
+      const thigh = new THREE.CylinderGeometry(0.068, 0.06, 0.36, 8);
+      thigh.rotateX(Math.PI / 2);
+      thigh.translate(lx, 0.5, 0.16);
+      bodyParts.push(prepGeo(thigh));
+
+      const shin = new THREE.CylinderGeometry(0.056, 0.045, 0.44, 8);
+      shin.translate(lx, 0.24, 0.32);
+      bodyParts.push(prepGeo(shin));
+    }
+
+    // Torso & Shoulders leaning slightly forward (y = 0.52 .. 1.06)
+    const torso = new THREE.CylinderGeometry(0.185, 0.155, 0.54, 10);
+    torso.translate(0, 0.8, 0.0);
+    bodyParts.push(prepGeo(torso));
+
+    const shoulders = new THREE.BoxGeometry(0.44, 0.14, 0.2);
+    shoulders.translate(0, 1.01, 0.0);
+    bodyParts.push(prepGeo(shoulders));
+
+    // Arms resting / clapping forward
+    for (const side of [-1, 1]) {
+      const upperArm = new THREE.CylinderGeometry(0.048, 0.042, 0.28, 8);
+      upperArm.rotateX(0.35);
+      upperArm.translate(side * 0.23, 0.88, 0.06);
+      bodyParts.push(prepGeo(upperArm));
+
+      const foreArm = new THREE.CylinderGeometry(0.04, 0.034, 0.24, 8);
+      foreArm.rotateX(1.15);
+      foreArm.translate(side * 0.21, 0.78, 0.2);
+      bodyParts.push(prepGeo(foreArm));
+    }
+
+    // Neck & Face (y = 1.08 .. 1.32)
+    const neck = new THREE.CylinderGeometry(0.048, 0.054, 0.09, 8);
+    neck.translate(0, 1.1, 0.01);
+    skinParts.push(prepGeo(neck));
+
+    const head = new THREE.SphereGeometry(0.11, 12, 10);
+    head.scale(0.9, 1.08, 0.96);
+    head.translate(0, 1.22, 0.02);
+    skinParts.push(prepGeo(head));
+
+    // Hair Cap covering top & back of head
+    const hair = new THREE.SphereGeometry(0.116, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.62);
+    hair.rotateX(-0.35);
+    hair.scale(0.93, 1.08, 0.98);
+    hair.translate(0, 1.23, 0.01);
+    hairParts.push(prepGeo(hair));
+
+    const scene = new THREE.Scene();
+    const bMesh = new THREE.Mesh(mergeGeometries(bodyParts, false), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+    bMesh.name = "CrowdBody";
+    const sMesh = new THREE.Mesh(mergeGeometries(skinParts, false), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+    sMesh.name = "CrowdSkin";
+    const hMesh = new THREE.Mesh(mergeGeometries(hairParts, false), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+    hMesh.name = "CrowdHair";
+    scene.add(bMesh, sMesh, hMesh);
+    await exportGlb(scene, "crowd-seated.glb");
+  }
+
+  // --- B. Standing Concertgoer (1.74m) + Cheering Variant (with raised arm) ---
+  const buildStanding = async (cheering, filename) => {
+    const bodyParts = [];
+    const skinParts = [];
+    const hairParts = [];
+
+    for (const lx of [-0.1, 0.1]) {
+      const leg = new THREE.CylinderGeometry(0.072, 0.052, 0.84, 8);
+      leg.translate(lx, 0.42, 0);
+      bodyParts.push(prepGeo(leg));
+    }
+
+    const torso = new THREE.CylinderGeometry(0.185, 0.155, 0.58, 10);
+    torso.translate(0, 1.13, 0);
+    bodyParts.push(prepGeo(torso));
+
+    const shoulders = new THREE.BoxGeometry(0.45, 0.14, 0.2);
+    shoulders.translate(0, 1.37, 0);
+    bodyParts.push(prepGeo(shoulders));
+
+    for (const side of [-1, 1]) {
+      if (cheering && side === 1) {
+        // Right arm raised high cheering / holding phone!
+        const armUp = new THREE.CylinderGeometry(0.048, 0.042, 0.34, 8);
+        armUp.rotateZ(-0.35);
+        armUp.rotateX(-0.3);
+        armUp.translate(0.28, 1.54, 0.06);
+        bodyParts.push(prepGeo(armUp));
+
+        const foreUp = new THREE.CylinderGeometry(0.038, 0.032, 0.28, 8);
+        foreUp.rotateZ(0.15);
+        foreUp.rotateX(-0.2);
+        foreUp.translate(0.32, 1.79, 0.12);
+        skinParts.push(prepGeo(foreUp));
+      } else {
+        const arm = new THREE.CylinderGeometry(0.048, 0.04, 0.52, 8);
+        arm.rotateZ(side * 0.1);
+        arm.translate(side * 0.25, 1.13, 0.02);
+        bodyParts.push(prepGeo(arm));
+      }
+    }
+
+    const neck = new THREE.CylinderGeometry(0.048, 0.054, 0.09, 8);
+    neck.translate(0, 1.47, 0);
+    skinParts.push(prepGeo(neck));
+
+    const head = new THREE.SphereGeometry(0.112, 12, 10);
+    head.scale(0.92, 1.08, 0.96);
+    head.translate(0, 1.61, 0.01);
+    skinParts.push(prepGeo(head));
+
+    const hair = new THREE.SphereGeometry(0.118, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.62);
+    hair.rotateX(-0.35);
+    hair.scale(0.94, 1.08, 0.98);
+    hair.translate(0, 1.62, 0.0);
+    hairParts.push(prepGeo(hair));
+
+    const scene = new THREE.Scene();
+    const bMesh = new THREE.Mesh(mergeGeometries(bodyParts, false), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+    bMesh.name = "CrowdBody";
+    const sMesh = new THREE.Mesh(mergeGeometries(skinParts, false), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+    sMesh.name = "CrowdSkin";
+    const hMesh = new THREE.Mesh(mergeGeometries(hairParts, false), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+    hMesh.name = "CrowdHair";
+    scene.add(bMesh, sMesh, hMesh);
+    await exportGlb(scene, filename);
+  };
+
+  await buildStanding(false, "crowd-standing.glb");
+  await buildStanding(true, "crowd-cheering.glb");
+}
+
 await buildArenaSeatGlb();
 await buildFloorPodGlb();
 await buildSpeakerArrayGlb();
 await buildTrussBayGlb();
 await buildStageRigGlb();
+await buildCrowdGlbs();

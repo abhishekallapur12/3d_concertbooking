@@ -1,11 +1,34 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
-import { useFrame } from "@react-three/fiber";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useFrame, useThree } from "@react-three/fiber";
 import { useGLTF } from "@react-three/drei";
 import * as THREE from "three";
+import { clone as cloneSkeleton } from "three/examples/jsm/utils/SkeletonUtils.js";
 import type { CameraMode, Seat } from "@/types";
-import { STAGE_CENTER } from "@/lib/venueGenerator";
+import {
+  CROWD_AVATAR_CATALOG,
+  LOD3_ARCHETYPE_IDS,
+  ROCKETBOX_FEMALE_ANIMS_URL,
+  ROCKETBOX_MALE_ANIMS_URL,
+  type CrowdDensityPreset,
+} from "./crowd/crowdCatalog";
+import {
+  buildCrowdDistribution,
+  type CrowdPersonSpec,
+} from "./crowd/crowdDistribution";
+import {
+  assignPersonToPooledRig,
+  createPooledCharacterRig,
+  updateAnimatedCharacterRig,
+  type AnimatedCharacterRig,
+} from "./crowd/CharacterAnimator";
+import {
+  bakeRocketboxLod3TemplateCached,
+  getCachedLod3Template,
+  partitionCrowdByCamera,
+  type Lod3PoseKind,
+} from "./crowd/CrowdLOD";
 
 interface LiveConcertCrowdProps {
   active: boolean;
@@ -13,324 +36,404 @@ interface LiveConcertCrowdProps {
   selectedSeatIds: string[];
   previewSeatId: string | null;
   cameraMode: CameraMode;
+  densityPreset?: CrowdDensityPreset;
 }
 
-const WARDROBE_PALETTE = [
-  "#14161b",
-  "#1f242d",
-  "#2a303c",
-  "#1e293b",
-  "#332629",
-  "#262f2a",
-  "#3a3530",
-  "#475569",
-  "#52525b",
-  "#6b7280",
-];
+const POSES: Lod3PoseKind[] = ["seated", "standing", "cheering"];
 
-const HAIR_HEAD_PALETTE = [
-  "#1a1614",
-  "#27201c",
-  "#382a22",
-  "#4b392e",
-  "#20242c",
-  "#5e4a3b",
-  "#2d2825",
-];
-
-function seeded(i: number) {
-  const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
-  return x - Math.floor(x);
+interface ActivePoolAssignment {
+  rig: AnimatedCharacterRig;
+  person: CrowdPersonSpec;
+  tier: "lod1" | "lod2";
 }
 
-function extractGeo(
-  scene: THREE.Object3D,
-  name: string,
-  fallback: THREE.BufferGeometry
-): THREE.BufferGeometry {
-  let found: THREE.BufferGeometry | null = null;
-  scene.traverse((o) => {
-    if (!found && (o as THREE.Mesh).isMesh && o.name === name) {
-      found = (o as THREE.Mesh).geometry;
-    }
-  });
-  return found ?? fallback;
-}
-
-function useCrowdMaterial(roughness = 0.84) {
-  const timeUniform = useMemo(() => ({ value: 0 }), []);
-
-  const material = useMemo(() => {
-    const mat = new THREE.MeshStandardMaterial({
-      roughness,
-      metalness: 0.04,
-    });
-    mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uTime = timeUniform;
-      shader.vertexShader =
-        `uniform float uTime;\n` +
-        shader.vertexShader.replace(
-          "#include <begin_vertex>",
-          `
-          #include <begin_vertex>
-          float instSeed = instanceMatrix[3][0] * 0.73 + instanceMatrix[3][2] * 1.19;
-          float heightWeight = clamp((position.y - 0.38) * 0.85, 0.0, 1.0);
-          float bounce = abs(sin(uTime * 6.38 + instSeed)) * 0.042 * heightWeight;
-          float sway = sin(uTime * 3.19 + instSeed * 1.4) * 0.025 * heightWeight;
-          transformed.y += bounce;
-          transformed.x += sway;
-          `
-        );
-    };
-    return mat;
-  }, [timeUniform, roughness]);
-
-  useEffect(() => () => material.dispose(), [material]);
-
-  useFrame(({ clock }) => {
-    timeUniform.value = clock.getElapsedTime();
-  });
-
-  return material;
-}
-
+/**
+ * Photorealistic, zero-stutter 3-Level LOD Human Crowd Renderer:
+ * - Pre-pooled LOD 1 & LOD 2 rigged Rocketbox skeletons (no remount clones mid-orbit)
+ * - Module-cached incrementally-baked LOD 3 textured Rocketbox InstancedMeshes
+ * - Static seated LOD 3 matrices written once (zero per-frame matrix churn for 1,400+ seats)
+ */
 export function LiveConcertCrowd({
   active,
   seats,
   selectedSeatIds,
   previewSeatId,
   cameraMode,
+  densityPreset = "full",
 }: LiveConcertCrowdProps) {
-  const seatedBodyRef = useRef<THREE.InstancedMesh>(null);
-  const seatedHeadRef = useRef<THREE.InstancedMesh>(null);
-  const standingBodyRef = useRef<THREE.InstancedMesh>(null);
-  const standingHeadRef = useRef<THREE.InstancedMesh>(null);
-  const phoneMeshRef = useRef<THREE.InstancedMesh>(null);
+  const { camera } = useThree();
 
-  const seatedGltf = useGLTF("/models/crowd-seated.glb");
-  const standingGltf = useGLTF("/models/crowd-standing.glb");
+  // Shared animation packs + compact 6-character low cast + 4 hero mid casts
+  const femaleAnims = useGLTF(ROCKETBOX_FEMALE_ANIMS_URL);
+  const maleAnims = useGLTF(ROCKETBOX_MALE_ANIMS_URL);
 
-  const { seatedBodyGeo, seatedHeadGeo, standingBodyGeo, standingHeadGeo } =
-    useMemo(() => {
-      const fb = new THREE.BoxGeometry(0.35, 0.6, 0.3);
-      return {
-        seatedBodyGeo: extractGeo(seatedGltf.scene, "CrowdBody", fb),
-        seatedHeadGeo: extractGeo(seatedGltf.scene, "CrowdHead", fb),
-        standingBodyGeo: extractGeo(standingGltf.scene, "CrowdBody", fb),
-        standingHeadGeo: extractGeo(standingGltf.scene, "CrowdHead", fb),
-      };
-    }, [seatedGltf.scene, standingGltf.scene]);
+  const low0 = useGLTF(CROWD_AVATAR_CATALOG[0].lowPath);
+  const low1 = useGLTF(CROWD_AVATAR_CATALOG[1].lowPath);
+  const low2 = useGLTF(CROWD_AVATAR_CATALOG[2].lowPath);
+  const low3 = useGLTF(CROWD_AVATAR_CATALOG[3].lowPath);
+  const low4 = useGLTF(CROWD_AVATAR_CATALOG[4].lowPath);
+  const low5 = useGLTF(CROWD_AVATAR_CATALOG[5].lowPath);
 
-  const phoneGeo = useMemo(() => new THREE.BoxGeometry(0.055, 0.09, 0.015), []);
-  useEffect(() => () => phoneGeo.dispose(), [phoneGeo]);
+  const mid0 = useGLTF(CROWD_AVATAR_CATALOG[0].midPath);
+  const mid2 = useGLTF(CROWD_AVATAR_CATALOG[2].midPath);
+  const mid3 = useGLTF(CROWD_AVATAR_CATALOG[3].midPath);
+  const mid4 = useGLTF(CROWD_AVATAR_CATALOG[4].midPath);
 
-  const bodyMat = useCrowdMaterial(0.86);
-  const headMat = useCrowdMaterial(0.76);
-
-  const selectedSet = useMemo(() => new Set(selectedSeatIds), [selectedSeatIds]);
-  const previewSeat = useMemo(
-    () => (previewSeatId ? seats.find((s) => s.id === previewSeatId) ?? null : null),
-    [previewSeatId, seats]
-  );
-
-  // Keep user's selected seats & immediate First-Person camera radius clear
-  const seatedCrowdList = useMemo(() => {
-    if (!active) return [];
-    const isFp = cameraMode === "first-person" && previewSeat !== null;
-    return seats.filter((s, idx) => {
-      if (selectedSet.has(s.id) || s.id === previewSeatId) return false;
-      if (isFp && previewSeat) {
-        const dist = Math.hypot(
-          s.position[0] - previewSeat.position[0],
-          s.position[2] - previewSeat.position[2]
-        );
-        if (dist < 1.9) return false;
-      }
-      return seeded(idx + 5) < 0.9;
+  const lowScenesById = useMemo(() => {
+    const arr = [low0, low1, low2, low3, low4, low5];
+    const map = new Map<string, THREE.Group>();
+    CROWD_AVATAR_CATALOG.forEach((def, idx) => {
+      map.set(def.id, arr[idx].scene as THREE.Group);
     });
-  }, [active, seats, selectedSet, previewSeatId, cameraMode, previewSeat]);
+    return map;
+  }, [low0, low1, low2, low3, low4, low5]);
 
-  const standingCrowdList = useMemo(() => {
-    if (!active) return [];
-    const list: {
-      pos: [number, number, number];
-      rotY: number;
-      bodyColor: string;
-      headColor: string;
-    }[] = [];
-    for (let i = 0; i < 240; i++) {
-      const rx = (seeded(i * 3 + 1) - 0.5) * 23.0;
-      const rz = -20.0 + seeded(i * 3 + 2) * 21.5;
-      if (rz <= -11.5 && Math.abs(rx) <= 2.6) continue;
-      if (Math.hypot(rx, rz - -7.8) <= 5.1) continue;
-      const rotY = Math.atan2(STAGE_CENTER[0] - rx, STAGE_CENTER[2] - rz);
-      list.push({
-        pos: [rx, 0, rz],
-        rotY,
-        bodyColor: WARDROBE_PALETTE[i % WARDROBE_PALETTE.length],
-        headColor: HAIR_HEAD_PALETTE[i % HAIR_HEAD_PALETTE.length],
-      });
-    }
-    return list;
-  }, [active]);
+  const midScenesById = useMemo(() => {
+    const map = new Map<string, THREE.Group>();
+    map.set(CROWD_AVATAR_CATALOG[0].id, mid0.scene as THREE.Group);
+    map.set(CROWD_AVATAR_CATALOG[2].id, mid2.scene as THREE.Group);
+    map.set(CROWD_AVATAR_CATALOG[3].id, mid3.scene as THREE.Group);
+    map.set(CROWD_AVATAR_CATALOG[4].id, mid4.scene as THREE.Group);
+    return map;
+  }, [mid0, mid2, mid3, mid4]);
 
-  const phoneLightList = useMemo(() => {
-    if (!active) return [];
-    const list: { pos: [number, number, number]; color: string }[] = [];
-    seatedCrowdList.forEach((s, idx) => {
-      if (seeded(idx * 17 + 9) < 0.1) {
-        list.push({
-          pos: [s.position[0] + 0.14, s.position[1] + 1.24, s.position[2]],
-          color: idx % 2 === 0 ? "#fef3c7" : "#e0f2fe",
-        });
-      }
-    });
-    standingCrowdList.forEach((p, idx) => {
-      if (seeded(idx * 23 + 3) < 0.16) {
-        list.push({
-          pos: [p.pos[0], 1.78, p.pos[2]],
-          color: idx % 2 === 0 ? "#fef3c7" : "#e0f2fe",
-        });
-      }
-    });
-    return list;
-  }, [active, seatedCrowdList, standingCrowdList]);
-
+  // Incrementally bake missing LOD 3 templates (3 per frame, cached permanently across toggles)
+  const [bakedVersion, setBakedVersion] = useState(0);
   useEffect(() => {
-    if (!active) return;
-    const dummy = new THREE.Object3D();
-    const color = new THREE.Color();
-
-    if (seatedBodyRef.current && seatedHeadRef.current) {
-      const hadB = Boolean(seatedBodyRef.current.instanceColor);
-      const hadH = Boolean(seatedHeadRef.current.instanceColor);
-      seatedCrowdList.forEach((seat, idx) => {
-        const heightVar = 0.94 + seeded(idx * 7) * 0.11;
-        dummy.position.set(seat.position[0], seat.position[1], seat.position[2]);
-        dummy.rotation.set(0, seat.rotationY, 0);
-        dummy.scale.set(1, heightVar, 1);
-        dummy.updateMatrix();
-        seatedBodyRef.current!.setMatrixAt(idx, dummy.matrix);
-        seatedHeadRef.current!.setMatrixAt(idx, dummy.matrix);
-
-        color.set(
-          WARDROBE_PALETTE[Math.floor(seeded(idx * 13) * WARDROBE_PALETTE.length)]
-        );
-        seatedBodyRef.current!.setColorAt(idx, color);
-
-        color.set(
-          HAIR_HEAD_PALETTE[
-          Math.floor(seeded(idx * 19) * HAIR_HEAD_PALETTE.length)
-          ]
-        );
-        seatedHeadRef.current!.setColorAt(idx, color);
-      });
-      seatedBodyRef.current.instanceMatrix.needsUpdate = true;
-      seatedHeadRef.current.instanceMatrix.needsUpdate = true;
-      if (seatedBodyRef.current.instanceColor) {
-        seatedBodyRef.current.instanceColor.needsUpdate = true;
-        if (!hadB) bodyMat.needsUpdate = true;
-      }
-      if (seatedHeadRef.current.instanceColor) {
-        seatedHeadRef.current.instanceColor.needsUpdate = true;
-        if (!hadH) headMat.needsUpdate = true;
-      }
-    }
-
-    if (standingBodyRef.current && standingHeadRef.current) {
-      const hadB = Boolean(standingBodyRef.current.instanceColor);
-      const hadH = Boolean(standingHeadRef.current.instanceColor);
-      standingCrowdList.forEach((fan, idx) => {
-        const heightVar = 0.94 + seeded(idx * 11) * 0.11;
-        dummy.position.set(fan.pos[0], fan.pos[1], fan.pos[2]);
-        dummy.rotation.set(0, fan.rotY, 0);
-        dummy.scale.set(1, heightVar, 1);
-        dummy.updateMatrix();
-        standingBodyRef.current!.setMatrixAt(idx, dummy.matrix);
-        standingHeadRef.current!.setMatrixAt(idx, dummy.matrix);
-
-        color.set(fan.bodyColor);
-        standingBodyRef.current!.setColorAt(idx, color);
-        color.set(fan.headColor);
-        standingHeadRef.current!.setColorAt(idx, color);
-      });
-      standingBodyRef.current.instanceMatrix.needsUpdate = true;
-      standingHeadRef.current.instanceMatrix.needsUpdate = true;
-      if (standingBodyRef.current.instanceColor) {
-        standingBodyRef.current.instanceColor.needsUpdate = true;
-        if (!hadB) bodyMat.needsUpdate = true;
-      }
-      if (standingHeadRef.current.instanceColor) {
-        standingHeadRef.current.instanceColor.needsUpdate = true;
-        if (!hadH) headMat.needsUpdate = true;
-      }
-    }
-
-    if (phoneMeshRef.current) {
-      const hadP = Boolean(phoneMeshRef.current.instanceColor);
-      phoneLightList.forEach((ph, idx) => {
-        dummy.position.set(ph.pos[0], ph.pos[1], ph.pos[2]);
-        dummy.rotation.set(0, seeded(idx) * Math.PI, 0);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
-        phoneMeshRef.current!.setMatrixAt(idx, dummy.matrix);
-
-        color.set(ph.color);
-        phoneMeshRef.current!.setColorAt(idx, color);
-      });
-      phoneMeshRef.current.instanceMatrix.needsUpdate = true;
-      if (phoneMeshRef.current.instanceColor) {
-        phoneMeshRef.current.instanceColor.needsUpdate = true;
-        if (!hadP && !Array.isArray(phoneMeshRef.current.material)) {
-          phoneMeshRef.current.material.needsUpdate = true;
+    const missing: { key: string; id: string; pose: Lod3PoseKind }[] = [];
+    for (let a = 0; a < LOD3_ARCHETYPE_IDS.length; a++) {
+      const id = LOD3_ARCHETYPE_IDS[a];
+      for (const pose of POSES) {
+        const key = `${a}_${pose}`;
+        if (!getCachedLod3Template(key)) {
+          missing.push({ key, id, pose });
         }
       }
     }
-  }, [active, seatedCrowdList, standingCrowdList, phoneLightList, bodyMat, headMat]);
+    if (missing.length === 0) return;
+
+    let idx = 0;
+    let rafId = 0;
+    const stepBake = () => {
+      const batchEnd = Math.min(idx + 3, missing.length);
+      for (; idx < batchEnd; idx++) {
+        const item = missing[idx];
+        const def = CROWD_AVATAR_CATALOG.find((c) => c.id === item.id)!;
+        const scene = lowScenesById.get(item.id)!;
+        const clips =
+          def.gender === "female"
+            ? femaleAnims.animations
+            : maleAnims.animations;
+        bakeRocketboxLod3TemplateCached(item.key, scene, clips, item.pose);
+      }
+      setBakedVersion((v) => v + 1);
+      if (idx < missing.length) {
+        rafId = requestAnimationFrame(stepBake);
+      }
+    };
+    rafId = requestAnimationFrame(stepBake);
+    return () => cancelAnimationFrame(rafId);
+  }, [lowScenesById, femaleAnims.animations, maleAnims.animations]);
+
+  // Deterministic crowd spatial distribution
+  const { allCrowd } = useMemo(
+    () =>
+      buildCrowdDistribution({
+        seats,
+        selectedSeatIds,
+        previewSeatId,
+        cameraMode,
+        densityPreset,
+      }),
+    [seats, selectedSeatIds, previewSeatId, cameraMode, densityPreset]
+  );
+
+  // Camera-distance LOD partitioning (checks every 0.5s when camera moves >6.0m)
+  const [lodPartition, setLodPartition] = useState(() =>
+    partitionCrowdByCamera(allCrowd, camera.position)
+  );
+  const lastCamPosRef = useRef(camera.position.clone());
+  const lodCheckTimerRef = useRef(0);
+
+  useEffect(() => {
+    setLodPartition(partitionCrowdByCamera(allCrowd, camera.position));
+    lastCamPosRef.current.copy(camera.position);
+  }, [allCrowd, camera]);
+
+  // Persistent reusable rig pool (eliminates mid-orbit SkeletonUtils.clone stutters)
+  const rigContainerRef = useRef<THREE.Group>(null);
+  const rigPoolRef = useRef<Map<string, AnimatedCharacterRig[]>>(new Map());
+  const activeAssignmentsRef = useRef<ActivePoolAssignment[]>([]);
+
+  useEffect(() => {
+    const container = rigContainerRef.current;
+    if (!container || !active) return;
+
+    const pool = rigPoolRef.current;
+    const usedCounts = new Map<string, number>();
+
+    // Hide all pooled rigs first before re-assigning active slots
+    pool.forEach((list) => {
+      for (const r of list) {
+        r.root.visible = false;
+      }
+    });
+
+    const assignList = (
+      specs: CrowdPersonSpec[],
+      tier: "lod1" | "lod2",
+      out: ActivePoolAssignment[]
+    ) => {
+      for (const person of specs) {
+        const poolKey = `${person.avatar.id}_${tier}`;
+        let list = pool.get(poolKey);
+        if (!list) {
+          list = [];
+          pool.set(poolKey, list);
+        }
+        const slotIdx = usedCounts.get(poolKey) ?? 0;
+        usedCounts.set(poolKey, slotIdx + 1);
+
+        let rig = list[slotIdx];
+        if (!rig) {
+          const src =
+            tier === "lod1"
+              ? midScenesById.get(person.avatar.id) ??
+                lowScenesById.get(person.avatar.id)!
+              : lowScenesById.get(person.avatar.id)!;
+          const clips =
+            person.avatar.gender === "female"
+              ? femaleAnims.animations
+              : maleAnims.animations;
+          const cloned = cloneSkeleton(src) as THREE.Group;
+          rig = createPooledCharacterRig({
+            avatarId: person.avatar.id,
+            tier,
+            clonedScene: cloned,
+            clips,
+          });
+          list.push(rig);
+          container.add(rig.root);
+        }
+
+        assignPersonToPooledRig(
+          rig,
+          person.animState,
+          person.isSeated,
+          person.phase,
+          person.speedMultiplier
+        );
+        rig.root.position.set(person.x, person.y, person.z);
+        rig.root.rotation.set(0, person.rotY, 0);
+        rig.root.scale.set(person.scaleXZ, person.scaleY, person.scaleXZ);
+        rig.root.visible = true;
+
+        out.push({ rig, person, tier });
+      }
+    };
+
+    const nextAssignments: ActivePoolAssignment[] = [];
+    assignList(lodPartition.lod1Hero, "lod1", nextAssignments);
+    assignList(lodPartition.lod2Animated, "lod2", nextAssignments);
+    activeAssignmentsRef.current = nextAssignments;
+  }, [
+    active,
+    lodPartition,
+    midScenesById,
+    lowScenesById,
+    femaleAnims.animations,
+    maleAnims.animations,
+  ]);
+
+  // Cleanup pooled mixers & phone props on component unmount
+  useEffect(() => {
+    const pool = rigPoolRef.current;
+    return () => {
+      pool.forEach((list) => {
+        for (const rig of list) {
+          rig.mixer.stopAllAction();
+          if (rig.phoneMesh) {
+            rig.phoneMesh.traverse((c) => {
+              const m = c as THREE.Mesh;
+              if (m.isMesh) {
+                m.geometry.dispose();
+                (m.material as THREE.Material).dispose();
+              }
+            });
+          }
+        }
+      });
+      pool.clear();
+    };
+  }, []);
+
+  // Bucket LOD 3 distant fans into (archetype 0..5 x pose) InstancedMeshes
+  const lod3Buckets = useMemo(() => {
+    const buckets: Record<string, CrowdPersonSpec[]> = {};
+    for (let a = 0; a < LOD3_ARCHETYPE_IDS.length; a++) {
+      for (const pose of POSES) {
+        buckets[`${a}_${pose}`] = [];
+      }
+    }
+    for (const p of lodPartition.lod3Distant) {
+      const pose: Lod3PoseKind = p.isSeated
+        ? "seated"
+        : p.animState === "cheering" || p.animState === "phone-recording"
+          ? "cheering"
+          : "standing";
+      buckets[`${p.avatar.archetypeIdx}_${pose}`].push(p);
+    }
+    return buckets;
+  }, [lodPartition.lod3Distant]);
+
+  const lod3Refs = useRef<Record<string, THREE.InstancedMesh | null>>({});
+  const dummy = useMemo(() => new THREE.Object3D(), []);
+
+  // Write static seated LOD 3 matrices ONCE when buckets or baked templates update
+  useEffect(() => {
+    if (!active) return;
+    for (let a = 0; a < LOD3_ARCHETYPE_IDS.length; a++) {
+      const key = `${a}_seated`;
+      const list = lod3Buckets[key];
+      const mesh = lod3Refs.current[key];
+      if (!mesh || !list || list.length === 0) continue;
+
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        dummy.position.set(p.x, p.y, p.z);
+        dummy.rotation.set(0, p.rotY, 0);
+        dummy.scale.set(p.scaleXZ, p.scaleY, p.scaleXZ);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  }, [active, lod3Buckets, bakedVersion, dummy]);
+
+  // Crisp fast fade-in (0.45s) + staggered dancing across ALL tiers and pit
+  const activationRef = useRef(0);
+  const frameParityRef = useRef(0);
+  const lod2AccumRef = useRef(0);
+  const lod3AccumRef = useRef(0);
+  const lod3HalfRef = useRef(0);
+
+  useFrame(({ clock }, delta) => {
+    if (!active) {
+      activationRef.current = 0;
+      return;
+    }
+
+    const dt = Math.min(delta, 0.05);
+    const t = clock.getElapsedTime();
+    activationRef.current = Math.min(1, activationRef.current + dt * 2.2);
+    const act = activationRef.current;
+    const scaleBlend = 0.82 + 0.18 * THREE.MathUtils.smoothstep(act, 0, 1);
+
+    // 1. Check camera LOD re-bucketing only every 0.5s & >6m move
+    lodCheckTimerRef.current += dt;
+    if (lodCheckTimerRef.current >= 0.5) {
+      lodCheckTimerRef.current = 0;
+      if (lastCamPosRef.current.distanceToSquared(camera.position) > 6.0 * 6.0) {
+        lastCamPosRef.current.copy(camera.position);
+        setLodPartition(partitionCrowdByCamera(allCrowd, camera.position));
+      }
+    }
+
+    // 2. Step pooled skeletal rigs (LOD 1 every frame; LOD 2 interleaved every 2nd frame)
+    frameParityRef.current = (frameParityRef.current + 1) % 2;
+    lod2AccumRef.current += dt;
+    const stepLod2 = frameParityRef.current === 0;
+    const lod2Dt = stepLod2 ? lod2AccumRef.current : 0;
+    if (stepLod2) lod2AccumRef.current = 0;
+
+    const beatFreq = (104 / 60) * Math.PI;
+    const assignments = activeAssignmentsRef.current;
+
+    for (let i = 0; i < assignments.length; i++) {
+      const { rig, person, tier } = assignments[i];
+      if (tier === "lod1") {
+        updateAnimatedCharacterRig(rig, dt, t, true);
+      } else if (stepLod2) {
+        updateAnimatedCharacterRig(rig, lod2Dt, t, false);
+      }
+
+      const bounce =
+        person.animState === "cheering" || person.animState === "dancing"
+          ? Math.abs(Math.sin(t * beatFreq * person.speedMultiplier + person.phase)) *
+            (person.isSeated ? 0.018 : 0.044) *
+            act
+          : 0;
+      rig.root.position.y = person.y + bounce;
+      rig.root.scale.set(
+        person.scaleXZ * scaleBlend,
+        person.scaleY * scaleBlend,
+        person.scaleXZ * scaleBlend
+      );
+    }
+
+    // 3. Interleaved full-stadium dancing across LOD 3 (half of archetypes per tick)
+    lod3AccumRef.current += dt;
+    if (lod3AccumRef.current >= 0.04) {
+      lod3AccumRef.current = 0;
+      const half = lod3HalfRef.current;
+      lod3HalfRef.current = (half + 1) % 2;
+      const startA = half * 3;
+      const endA = Math.min(LOD3_ARCHETYPE_IDS.length, startA + 3);
+
+      for (let a = startA; a < endA; a++) {
+        for (const pose of POSES) {
+          const key = `${a}_${pose}`;
+          const mesh = lod3Refs.current[key];
+          const list = lod3Buckets[key];
+          if (!mesh || !list || list.length === 0) continue;
+
+          for (let i = 0; i < list.length; i++) {
+            const p = list[i];
+            const hop =
+              pose === "seated"
+                ? Math.abs(Math.sin(t * beatFreq * p.speedMultiplier + p.phase)) * 0.016
+                : Math.abs(Math.sin(t * beatFreq * p.speedMultiplier + p.phase)) *
+                  (pose === "cheering" ? 0.062 : 0.038);
+            const sway = Math.sin(t * beatFreq * 0.5 + p.phase) * (pose === "seated" ? 0.048 : 0.065);
+            dummy.position.set(p.x, p.y + hop, p.z);
+            dummy.rotation.set(0, p.rotY, sway);
+            dummy.scale.set(
+              p.scaleXZ * scaleBlend,
+              p.scaleY * scaleBlend,
+              p.scaleXZ * scaleBlend
+            );
+            dummy.updateMatrix();
+            mesh.setMatrixAt(i, dummy.matrix);
+          }
+          mesh.instanceMatrix.needsUpdate = true;
+        }
+      }
+    }
+  });
 
   if (!active) return null;
 
   return (
     <group>
-      {seatedCrowdList.length > 0 && (
-        <>
-          <instancedMesh
-            ref={seatedBodyRef}
-            args={[seatedBodyGeo, bodyMat, seatedCrowdList.length]}
-            raycast={() => null}
-          />
-          <instancedMesh
-            ref={seatedHeadRef}
-            args={[seatedHeadGeo, headMat, seatedCrowdList.length]}
-            raycast={() => null}
-          />
-        </>
-      )}
+      {/* Pooled LOD 1 & LOD 2 Skeletal Humans */}
+      <group ref={rigContainerRef} />
 
-      {standingCrowdList.length > 0 && (
-        <>
+      {/* LOD 3: Distant Stadium Crowd (Cached Textured Rocketbox InstancedMeshes) */}
+      {Object.entries(lod3Buckets).map(([key, list]) => {
+        if (list.length === 0) return null;
+        const tpl = getCachedLod3Template(key);
+        if (!tpl) return null;
+        return (
           <instancedMesh
-            ref={standingBodyRef}
-            args={[standingBodyGeo, bodyMat, standingCrowdList.length]}
-            raycast={() => null}
+            key={`lod3-${key}`}
+            ref={(el) => {
+              lod3Refs.current[key] = el;
+            }}
+            args={[tpl.geometry, tpl.materials, list.length]}
+            frustumCulled={false}
           />
-          <instancedMesh
-            ref={standingHeadRef}
-            args={[standingHeadGeo, headMat, standingCrowdList.length]}
-            raycast={() => null}
-          />
-        </>
-      )}
-
-      {phoneLightList.length > 0 && (
-        <instancedMesh
-          ref={phoneMeshRef}
-          args={[phoneGeo, undefined, phoneLightList.length]}
-          raycast={() => null}
-        >
-          <meshBasicMaterial />
-        </instancedMesh>
-      )}
+        );
+      })}
     </group>
   );
 }

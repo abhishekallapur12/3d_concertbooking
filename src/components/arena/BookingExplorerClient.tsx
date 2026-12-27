@@ -3,7 +3,7 @@
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Calendar,
@@ -11,17 +11,27 @@ import {
   ChevronRight,
   Compass,
   Eye,
+  Flame,
   GitCompare,
   Layers,
   MapPin,
   Maximize2,
+  Music,
   RotateCcw,
   Sparkles,
+  Upload,
+  Volume2,
+  VolumeX,
   Zap,
 } from "lucide-react";
 import { useBookingStore } from "@/store/useBookingStore";
 import { CATEGORY_COLORS } from "@/lib/venueGenerator";
+import {
+  concertAudio,
+  type ConcertTrackId,
+} from "@/lib/concertAudio";
 import type { CameraMode, Seat } from "@/types";
+import type { CrowdDensityPreset } from "./crowd/crowdCatalog";
 import type { CameraTargetSpec } from "./CameraRig";
 import { SeatComparisonModal } from "./SeatComparisonModal";
 import { SeatTooltip } from "./SeatTooltip";
@@ -124,6 +134,12 @@ export function BookingExplorerClient({ eventId }: { eventId: string }) {
   const [resetLookNonce, setResetLookNonce] = useState(0);
   const [compareOpen, setCompareOpen] = useState(false);
   const [quickPickOpen, setQuickPickOpen] = useState(false);
+  const [liveShowActive, setLiveShowActive] = useState(false);
+  const [crowdDensity, setCrowdDensity] = useState<CrowdDensityPreset>("full");
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [trackId, setTrackId] = useState<ConcertTrackId>("punjabi-anthem");
+  const [customTrackName, setCustomTrackName] = useState<string | null>(null);
+  const audioInputRef = useRef<HTMLInputElement>(null);
   const [hoveredInfo, setHoveredInfo] = useState<{
     seat: Seat;
     x: number;
@@ -167,6 +183,50 @@ export function BookingExplorerClient({ eventId }: { eventId: string }) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [cameraMode]);
+
+  // Stop Web Audio soundtrack cleanly on unmount
+  useEffect(() => {
+    return () => {
+      concertAudio.stop();
+    };
+  }, []);
+
+  const toggleLiveShow = useCallback(() => {
+    setLiveShowActive((prev) => {
+      const next = !prev;
+      if (next) {
+        concertAudio.start();
+        concertAudio.setMuted(audioMuted);
+      } else {
+        concertAudio.stop();
+      }
+      return next;
+    });
+  }, [audioMuted]);
+
+  const toggleAudioMute = useCallback(() => {
+    setAudioMuted((prev) => {
+      const next = !prev;
+      concertAudio.setMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleTrackSwitch = useCallback((nextId: ConcertTrackId) => {
+    setTrackId(nextId);
+    concertAudio.setTrack(nextId);
+  }, []);
+
+  const handleCustomAudioFile = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      setCustomTrackName(file.name.replace(/\.[^/.]+$/, "").slice(0, 18));
+      setTrackId("custom");
+      concertAudio.playCustomFile(file);
+    },
+    []
+  );
 
   const showToast = useCallback((msg: string) => {
     setFeedbackToast(msg);
@@ -342,6 +402,114 @@ export function BookingExplorerClient({ eventId }: { eventId: string }) {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleLiveShow}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
+              liveShowActive
+                ? "border border-orange-400/60 bg-gradient-to-r from-orange-500 to-rose-500 text-white shadow-[0_0_24px_rgba(249,115,22,0.45)]"
+                : "border border-fuchsia-400/40 bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/25"
+            }`}
+            title="Fill stadium with live crowd, performing bandstars, pyro fire, and music"
+          >
+            {liveShowActive ? (
+              <>
+                <Flame className="h-3.5 w-3.5 animate-pulse" />
+                <span>Live Show ON</span>
+              </>
+            ) : (
+              <>
+                <Music className="h-3.5 w-3.5" />
+                <span>Start Live Show</span>
+              </>
+            )}
+          </button>
+
+          {liveShowActive && (
+            <>
+              <div
+                className="hidden items-center gap-0.5 rounded-full border border-white/12 bg-white/[0.04] p-0.5 text-[11px] sm:inline-flex"
+                title="Crowd Density Preset"
+              >
+                {(
+                  [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Med" },
+                    { id: "full", label: "Full" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setCrowdDensity(opt.id)}
+                    className={`rounded-full px-2.5 py-1 font-medium transition ${
+                      crowdDensity === opt.id
+                        ? "bg-white text-zinc-950"
+                        : "text-zinc-300 hover:text-white"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                className="hidden items-center gap-1 rounded-full border border-white/12 bg-white/[0.04] p-0.5 text-[11px] lg:inline-flex"
+                title="Live Concert Song"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleTrackSwitch(
+                      trackId === "punjabi-anthem" ? "desi-groove" : "punjabi-anthem"
+                    )
+                  }
+                  className={`rounded-full px-2.5 py-1 font-medium transition ${
+                    trackId !== "custom"
+                      ? "bg-amber-400 text-zinc-950"
+                      : "text-zinc-300 hover:text-white"
+                  }`}
+                  title="Switch live concert beat"
+                >
+                  {trackId === "desi-groove" ? "Desi Chill" : "Punjabi Dhol"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => audioInputRef.current?.click()}
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition ${
+                    trackId === "custom"
+                      ? "bg-emerald-400 text-zinc-950"
+                      : "text-zinc-300 hover:text-white"
+                  }`}
+                  title="Load any Karan Aujla or custom MP3/WAV song from your computer"
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>{customTrackName ?? "MP3"}</span>
+                </button>
+                <input
+                  ref={audioInputRef}
+                  type="file"
+                  accept="audio/*"
+                  onChange={handleCustomAudioFile}
+                  className="hidden"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={toggleAudioMute}
+                className="inline-flex items-center justify-center rounded-full border border-white/15 bg-white/[0.06] p-1.5 text-zinc-200 transition hover:bg-white/15"
+                title={audioMuted ? "Unmute concert music" : "Mute concert music"}
+              >
+                {audioMuted ? (
+                  <VolumeX className="h-3.5 w-3.5 text-zinc-400" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-emerald-300" />
+                )}
+              </button>
+            </>
+          )}
+
           {selectedSeats.length >= 2 && (
             <button
               type="button"
@@ -394,6 +562,8 @@ export function BookingExplorerClient({ eventId }: { eventId: string }) {
             previewSeat={previewSeat}
             fpFov={fpFov}
             resetLookNonce={resetLookNonce}
+            liveShowActive={liveShowActive}
+            crowdDensity={crowdDensity}
             onFpFovChange={setFpFov}
             onHoverSeat={handleHoverSeat}
             onSelectSeat={handleSelectSeat}
